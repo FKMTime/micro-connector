@@ -64,6 +64,9 @@ pub enum UnixRequestData {
         inspection_running: Option<bool>,
         /// Station's Wi-Fi signal in dBm; `None` (sent as `null`) when it reports none
         rssi: Option<i8>,
+        /// Penalty the judge picked before submitting: seconds added or `-1` for DNF; `None`
+        /// (sent as `null`) until one is picked or when the firmware doesn't report it
+        penalty: Option<i8>,
     },
     /// What the access point reports about a station, when the connector runs on it.
     /// Sent without waiting for a reply: older backends don't answer it.

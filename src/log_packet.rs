@@ -17,6 +17,11 @@ const LIVE_FLAG_INSPECTION_RUNNING: u8 = 1 << 1;
 /// Station's Wi-Fi RSSI (i8, dBm) right after the live-state block; `0` = no reading.
 /// Firmware before it zero-fills the byte, so it reads as unknown without a version bump.
 const LIVE_RSSI_OFFSET: usize = LIVE_STATE_OFFSET + 4;
+/// The judge has picked a penalty for the attempt: the byte after the RSSI holds it.
+const LIVE_FLAG_PENALTY: u8 = 1 << 2;
+/// Penalty the judge picked before submitting (i8: seconds added, `-1` = DNF). Meaningless
+/// without [`LIVE_FLAG_PENALTY`]: firmware before it zero-fills the byte.
+const LIVE_PENALTY_OFFSET: usize = LIVE_STATE_OFFSET + 5;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct LogPacket<'a> {
@@ -31,6 +36,9 @@ pub struct LogPacket<'a> {
     pub inspection_running: Option<bool>,
     /// Station's Wi-Fi signal in dBm; `None` without the live-state block or a reading.
     pub rssi: Option<i8>,
+    /// Penalty the judge picked before submitting, seconds or `-1` for DNF; `None` until one is
+    /// picked or from firmware that doesn't report it.
+    pub penalty: Option<i8>,
     pub lines: Vec<&'a str>,
     /// A line ran past the end of the packet or wasn't utf8. `lines` stops before it.
     pub lines_malformed: bool,
@@ -106,6 +114,9 @@ pub fn parse_log_packet(buf: &[u8]) -> Result<LogPacket<'_>> {
             packet.timer_running = Some(flags & LIVE_FLAG_TIMER_RUNNING != 0);
             packet.inspection_running = Some(flags & LIVE_FLAG_INSPECTION_RUNNING != 0);
             packet.rssi = read_rssi(buf);
+            if flags & LIVE_FLAG_PENALTY != 0 {
+                packet.penalty = buf.get(LIVE_PENALTY_OFFSET).map(|&byte| byte as i8);
+            }
         }
     }
 
@@ -491,6 +502,7 @@ mod tests {
                 timer_running: Some(true),
                 inspection_running: Some(false),
                 rssi: None,
+                penalty: None,
                 lines: vec![],
                 lines_malformed: false,
                 truncated: false,
@@ -512,5 +524,44 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    fn with_penalty(mut packet: Vec<u8>, penalty: i8) -> Vec<u8> {
+        packet[LIVE_PENALTY_OFFSET] = penalty as u8;
+        packet
+    }
+
+    #[test]
+    fn penalty_from_the_live_header() {
+        for penalty in [0i8, 2, 4, 16, -1] {
+            let packet = with_penalty(
+                with_live_state(current_header(), LIVE_STATE_VERSION, LIVE_FLAG_PENALTY),
+                penalty,
+            );
+            let packet = with_line(packet, "I one");
+            let parsed = parse_log_packet(&packet).unwrap();
+
+            assert_eq!(parsed.penalty, Some(penalty));
+            assert_eq!(parsed.timer_running, Some(false));
+            assert_eq!(parsed.lines, ["I one"]);
+        }
+    }
+
+    /// Older firmware zero-fills byte 87 without the flag: that's no reading, not "no penalty".
+    #[test]
+    fn penalty_is_none_without_its_flag() {
+        let packets = [
+            with_penalty(
+                with_live_state(current_header(), LIVE_STATE_VERSION, 0b01),
+                2,
+            ),
+            with_live_state(current_header(), LIVE_STATE_VERSION, 0b00),
+            with_penalty(current_header(), 2),
+            with_penalty(with_live_state(current_header(), 0, LIVE_FLAG_PENALTY), 2),
+        ];
+
+        for packet in packets {
+            assert_eq!(parse_log_packet(&packet).unwrap().penalty, None);
+        }
     }
 }
