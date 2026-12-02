@@ -483,6 +483,7 @@ mod tests {
             timer_running: None,
             inspection_running: None,
             rssi: None,
+            penalty: None,
         }
     }
 

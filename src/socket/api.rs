@@ -151,6 +151,7 @@ pub async fn send_current_state(esp_id: u32, packet: LogPacket<'_>) -> Result<()
             timer_running: packet.timer_running,
             inspection_running: packet.inspection_running,
             rssi: packet.rssi,
+            penalty: packet.penalty,
         })
         .await
         .map(|_| ())
@@ -225,6 +226,7 @@ mod tests {
                 timer_running,
                 inspection_running,
                 rssi,
+                penalty: None,
             },
         };
 
@@ -258,6 +260,34 @@ mod tests {
         let json = current_time_info_with_rssi(None, None, Some(-67));
 
         assert_eq!(json["data"]["rssi"], -67);
+    }
+
+    /// The judge's penalty before submitting (SPEC-017), `null` until one is picked
+    #[test]
+    fn current_time_info_sends_penalty() {
+        let req = UnixRequest {
+            tag: Some(7),
+            data: UnixRequestData::CurrentTimeInfo {
+                esp_id: 0xA1B2,
+                time: Some(1_000),
+                inspection: None,
+                competitor: None,
+                group_id: None,
+                session_id: None,
+                timer_running: Some(false),
+                inspection_running: Some(false),
+                rssi: None,
+                penalty: Some(-1),
+            },
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["data"]["penalty"], -1);
+
+        let data = current_time_info(Some(false), Some(false));
+        assert_eq!(
+            data["data"].as_object().unwrap().get("penalty"),
+            Some(&serde_json::Value::Null)
+        );
     }
 
     #[test]
