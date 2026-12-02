@@ -87,6 +87,9 @@ pub enum TimerPacketInner {
         secure_rfid: bool,
         auto_setup: bool,
         sound_enabled: bool,
+        /// Left out when unset, so the station keeps its own menu volume.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        volume: Option<u8>,
     },
     Battery {
         level: Option<f64>,
@@ -138,11 +141,22 @@ pub struct AppState {
     pub secure_rfid: bool,
     pub auto_setup: bool,
     pub sound_enabled: bool,
+    pub buzzer_volume: Option<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeviceSettings {
     pub sign_key: Option<u32>,
+    /// Overrides the competition's `sound_enabled` for this station when set.
+    pub sound_enabled: Option<bool>,
+}
+
+impl AppState {
+    /// Whether a station beeps on a card scan: the competition's switch, unless the backend
+    /// muted this station (blindfolded rounds).
+    pub fn station_sound_enabled(&self, settings: Option<&DeviceSettings>) -> bool {
+        self.sound_enabled && settings.and_then(|s| s.sound_enabled).unwrap_or(true)
+    }
 }
 
 /// Devices with a live websocket connection, each with its open connections: a device can
@@ -238,6 +252,7 @@ impl SharedAppState {
                 secure_rfid: false,
                 auto_setup: false,
                 sound_enabled: true,
+                buzzer_volume: None,
             })),
             bc,
         }
@@ -398,5 +413,54 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(!devices.contains(DEVICE_ID));
+    }
+
+    #[test]
+    fn station_sound_follows_the_competition_unless_muted() {
+        let mut state = AppState {
+            server_status_received: true,
+            should_update: false,
+            devices_settings: HashMap::new(),
+            locales: Vec::new(),
+            default_locale: "en".to_string(),
+            fkm_token: 0,
+            secure_rfid: false,
+            auto_setup: false,
+            sound_enabled: true,
+            buzzer_volume: None,
+        };
+        let muted = DeviceSettings {
+            sign_key: None,
+            sound_enabled: Some(false),
+        };
+
+        assert!(state.station_sound_enabled(None));
+        assert!(state.station_sound_enabled(Some(&DeviceSettings::default())));
+        assert!(!state.station_sound_enabled(Some(&muted)));
+
+        state.sound_enabled = false;
+        let unmuted = DeviceSettings {
+            sign_key: None,
+            sound_enabled: Some(true),
+        };
+        assert!(!state.station_sound_enabled(Some(&unmuted)));
+    }
+
+    #[test]
+    fn volume_is_left_out_of_device_settings_when_unset() {
+        let settings = |volume| TimerPacketInner::DeviceSettings {
+            added: true,
+            locales: Vec::new(),
+            default_locale: "en".to_string(),
+            fkm_token: 0,
+            secure_rfid: false,
+            auto_setup: false,
+            sound_enabled: true,
+            volume,
+        };
+        let json = |volume| serde_json::to_value(settings(volume)).unwrap();
+
+        assert!(json(None)["device_settings"].get("volume").is_none());
+        assert_eq!(json(Some(0))["device_settings"]["volume"], 0);
     }
 }
