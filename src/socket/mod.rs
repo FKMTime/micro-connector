@@ -319,7 +319,8 @@ async fn process_untagged_response(data: UnixResponseData, state: &SharedAppStat
                 || inner_state.auto_setup != status.auto_setup
                 || inner_state.fkm_token != status.fkm_token
                 || inner_state.secure_rfid != status.secure_rfid
-                || inner_state.sound_enabled != status.sound_enabled;
+                || inner_state.sound_enabled != status.sound_enabled
+                || inner_state.buzzer_volume != status.buzzer_volume;
 
             inner_state.server_status_received = true;
             inner_state.should_update = status.should_update;
@@ -329,10 +330,12 @@ async fn process_untagged_response(data: UnixResponseData, state: &SharedAppStat
             inner_state.fkm_token = status.fkm_token;
             inner_state.secure_rfid = status.secure_rfid;
             inner_state.sound_enabled = status.sound_enabled;
+            inner_state.buzzer_volume = status.buzzer_volume;
 
             for device in &status.devices {
                 let device_settings = crate::structs::DeviceSettings {
                     sign_key: device.sign_key,
+                    sound_enabled: device.sound_enabled,
                 };
 
                 let old = inner_state

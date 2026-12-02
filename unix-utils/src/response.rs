@@ -102,6 +102,10 @@ pub struct CompetitionStatusResp {
     pub secure_rfid: bool,
     pub auto_setup: bool,
     pub sound_enabled: bool,
+    /// Buzzer volume for every station; `None` (or a backend that doesn't send it) leaves each
+    /// station on its own menu volume.
+    #[serde(default)]
+    pub buzzer_volume: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -109,6 +113,10 @@ pub struct CompetitionStatusResp {
 pub struct CompetitionStatusDevice {
     pub esp_id: u32,
     pub sign_key: Option<u32>,
+    /// Whether this station beeps on a card scan, e.g. off during blindfolded rounds; `None`
+    /// (or a backend that doesn't send it) follows the competition's `sound_enabled`.
+    #[serde(default)]
+    pub sound_enabled: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -150,6 +158,7 @@ impl Default for CompetitionStatusResp {
             secure_rfid: false,
             auto_setup: false,
             sound_enabled: true,
+            buzzer_volume: None,
         }
     }
 }

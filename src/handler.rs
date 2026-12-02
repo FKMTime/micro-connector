@@ -125,7 +125,7 @@ async fn send_device_status(
 ) -> Result<()> {
     let state = state.inner.read().await;
     let settings = state.devices_settings.get(&esp_connect_info.id);
-    let settings_frame = if let Some(_settings) = settings {
+    let settings_frame = if let Some(settings) = settings {
         TimerPacket {
             tag: None,
             data: TimerPacketInner::DeviceSettings {
@@ -135,7 +135,8 @@ async fn send_device_status(
                 fkm_token: state.fkm_token,
                 secure_rfid: state.secure_rfid,
                 auto_setup: state.auto_setup,
-                sound_enabled: state.sound_enabled,
+                sound_enabled: state.station_sound_enabled(Some(settings)),
+                volume: state.buzzer_volume,
             },
         }
     } else {
@@ -149,6 +150,7 @@ async fn send_device_status(
                 secure_rfid: false,
                 auto_setup: false,
                 sound_enabled: state.sound_enabled,
+                volume: state.buzzer_volume,
             },
         }
     };
@@ -532,7 +534,7 @@ mod tests {
         inner.should_update = should_update;
         inner
             .devices_settings
-            .insert(DEVICE_ID, DeviceSettings { sign_key: None });
+            .insert(DEVICE_ID, DeviceSettings::default());
         drop(inner);
         state
     }
@@ -631,15 +633,42 @@ mod tests {
     fn add_is_forwarded_for_an_unknown_device_or_a_new_key() {
         let known = DeviceSettings {
             sign_key: Some(1234),
+            ..Default::default()
         };
 
         assert!(should_forward_add(None, 1234));
         assert!(should_forward_add(Some(&known), 5678));
-        assert!(should_forward_add(
-            Some(&DeviceSettings { sign_key: None }),
-            5678
-        ));
+        assert!(should_forward_add(Some(&DeviceSettings::default()), 5678));
         assert!(!should_forward_add(Some(&known), 1234));
+    }
+
+    #[tokio::test]
+    async fn a_muted_station_gets_its_sound_and_the_volume_on_connect() {
+        let state = state_with_device(false).await;
+        {
+            let mut inner = state.inner.write().await;
+            inner.buzzer_volume = Some(7);
+            inner.devices_settings.insert(
+                DEVICE_ID,
+                DeviceSettings {
+                    sign_key: None,
+                    sound_enabled: Some(false),
+                },
+            );
+        }
+
+        let mut device = connect_device(&state).await;
+        wait_for_frame(&mut device, |frame| {
+            let Ok(text) = frame.to_text() else {
+                return false;
+            };
+            let Ok(packet) = serde_json::from_str::<serde_json::Value>(text) else {
+                return false;
+            };
+            let settings = &packet["data"]["device_settings"];
+            settings["sound_enabled"] == false && settings["volume"] == 7
+        })
+        .await;
     }
 
     #[tokio::test]

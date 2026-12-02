@@ -215,6 +215,7 @@ impl Fkm {
                 self.devices.push(CompetitionStatusDevice {
                     esp_id: *esp_id,
                     sign_key: Some(*sign_key),
+                    sound_enabled: None,
                 });
                 let status = self.status();
                 self.push(status);
