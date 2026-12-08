@@ -12,9 +12,10 @@
 //! "standard"|"extra_given","value":..,"penalty":..,"noCards":false}`, `{"cmd":"delete",
 //! "sessionId":..}`, `{"cmd":"drop_reply","espId":..}` (the next attempt of that device is entered
 //! but never answered), or `hold_reply` / `release_reply` with `espId` to deliver a success later.
-//! `{"cmd":"card_assign_mode","espId":..,"name":..}` picks a station as the card scanner for that
-//! person (SPEC-015), and without `name` takes it out of card mode; a card tapped on it is then
-//! assigned unless it belongs to someone already.
+//! `{"cmd":"card_assign_mode","espId":..,"name":..}` picks a station as the card scanner for the
+//! person of that name in `tests.json` (SPEC-015), and without `name` takes it out of card mode; a
+//! card tapped on it then becomes another card of that person, unless it belongs to someone already.
+//! The station leaves card mode by itself after the lease, so a script waiting longer repeats it.
 //! Every request with its answer, push and command is appended to `E2E_LOG`
 //! (JSON lines: `{"ms","req","resp"}`, `{"ms","push"}`, `{"ms","ctl","result"}`).
 
@@ -156,9 +157,7 @@ struct Fkm {
     drop_replies: Vec<u32>,
     held_replies: HashMap<u32, Option<UnixResponse>>,
     /// Stations in card mode, with the person a tapped card goes to
-    card_scanners: HashMap<u32, String>,
-    /// Cards assigned in card mode, with their person
-    assigned_cards: HashMap<u64, String>,
+    card_scanners: HashMap<u32, CardInfo>,
     log: std::fs::File,
     /// the connected micro-connector (FKMTime pushes to every socket; one is enough here)
     out: Option<UnboundedSender<UnixResponse>>,
@@ -342,19 +341,18 @@ impl Fkm {
     }
 
     fn assign_card(&mut self, esp_id: u32, card_id: &str) -> Reply {
-        let Some(name) = self.card_scanners.get(&esp_id).cloned() else {
+        let Some(person) = self.card_scanners.get(&esp_id).cloned() else {
             return Err(("Station is not assigning cards", false));
         };
         let Ok(card_id) = card_id.parse::<u64>() else {
             return Err(("Wrong card", false));
         };
-        if self.competition.cards.contains_key(&card_id)
-            || self.assigned_cards.contains_key(&card_id)
-        {
+        if self.competition.cards.contains_key(&card_id) {
             return Err(("Card already assigned", false));
         }
 
-        self.assigned_cards.insert(card_id, name.clone());
+        let name = person.name.clone();
+        self.competition.cards.insert(card_id, person);
         Ok(UnixResponseData::AssignCardResp {
             line1: "Card assigned".to_string(),
             line2: name,
@@ -362,19 +360,30 @@ impl Fkm {
     }
 
     /// The organizer picks (or releases) a station as the card scanner on the panel.
-    fn card_assign_mode(&mut self, esp_id: u32, name: Option<&str>) -> bool {
-        let enabled = name.is_some();
-        match name {
-            Some(name) => self.card_scanners.insert(esp_id, name.to_string()),
+    fn card_assign_mode(&mut self, esp_id: u32, name: Option<&str>) -> Result<bool, &'static str> {
+        let person = match name {
+            Some(name) => Some(
+                self.competition
+                    .cards
+                    .values()
+                    .find(|p| p.name == name)
+                    .cloned()
+                    .ok_or("no person with this name")?,
+            ),
+            None => None,
+        };
+        let enabled = person.is_some();
+        match person {
+            Some(person) => self.card_scanners.insert(esp_id, person),
             None => self.card_scanners.remove(&esp_id),
         };
-        self.push(UnixResponseData::CardAssignMode {
+        Ok(self.push(UnixResponseData::CardAssignMode {
             esp_id,
             enabled,
             line1: if enabled { "Assign card to" } else { "" }.to_string(),
             line2: name.unwrap_or_default().to_string(),
             lease_seconds: CARD_ASSIGN_LEASE_SECONDS,
-        })
+        }))
     }
 
     fn enter_attempt(&mut self, data: &UnixRequestData) -> Reply {
@@ -533,7 +542,7 @@ impl Fkm {
                 None => Err("no held reply for this device"),
             },
             Command::CardAssignMode { esp_id, name } => {
-                Ok(self.card_assign_mode(*esp_id, name.as_deref()))
+                self.card_assign_mode(*esp_id, name.as_deref())
             }
         };
         let result = match result {
@@ -620,7 +629,6 @@ pub async fn run(socket_path: &str, tests_json: &[u8]) -> Result<()> {
         drop_replies: Vec::new(),
         held_replies: HashMap::new(),
         card_scanners: HashMap::new(),
-        assigned_cards: HashMap::new(),
         log,
         out: None,
     }));
@@ -739,7 +747,6 @@ mod tests {
             drop_replies: Vec::new(),
             held_replies: HashMap::new(),
             card_scanners: HashMap::new(),
-            assigned_cards: HashMap::new(),
             log: std::fs::OpenOptions::new()
                 .write(true)
                 .open("/dev/null")
@@ -761,44 +768,76 @@ mod tests {
         reply.and_then(|r| r.data).expect("tagged reply")
     }
 
+    fn error_message(reply: UnixResponseData) -> String {
+        match reply {
+            UnixResponseData::Error { message, .. } => message,
+            other => panic!("not an error: {other:?}"),
+        }
+    }
+
     #[test]
     fn card_mode_assigns_a_new_card_to_the_picked_person() {
         let (mut fkm, mut rx) = fkm();
         const NEW_CARD: u64 = 3_735_928_559;
+        const PERSON: &str = "Filip Dziurka";
 
-        assert!(matches!(
-            assign_card(&mut fkm, 42, NEW_CARD),
-            UnixResponseData::Error { .. }
-        ));
+        assert_eq!(
+            error_message(assign_card(&mut fkm, 42, NEW_CARD)),
+            "Station is not assigning cards"
+        );
 
         let cmd = serde_json::from_value(json!({
-            "cmd": "card_assign_mode", "espId": 42, "name": "Tobin Ashgrove"
+            "cmd": "card_assign_mode", "espId": 42, "name": "Nobody Known"
+        }))
+        .unwrap();
+        assert_eq!(fkm.command(cmd)["ok"], false);
+        assert!(rx.try_recv().is_err());
+
+        let cmd = serde_json::from_value(json!({
+            "cmd": "card_assign_mode", "espId": 42, "name": PERSON
         }))
         .unwrap();
         assert_eq!(fkm.command(cmd)["delivered"], true);
-        let push = rx.try_recv().expect("card mode pushed");
-        assert!(matches!(
-            push.data,
-            Some(UnixResponseData::CardAssignMode {
-                esp_id: 42,
-                enabled: true,
-                ..
-            })
-        ));
+        let Some(UnixResponseData::CardAssignMode {
+            esp_id: 42,
+            enabled: true,
+            line1,
+            line2,
+            lease_seconds,
+        }) = rx.try_recv().expect("card mode pushed").data
+        else {
+            panic!("card mode not enabled for the station");
+        };
+        assert_eq!((line1.as_str(), line2.as_str()), ("Assign card to", PERSON));
+        assert_eq!(lease_seconds, CARD_ASSIGN_LEASE_SECONDS);
 
         let UnixResponseData::AssignCardResp { line2, .. } = assign_card(&mut fkm, 42, NEW_CARD)
         else {
             panic!("card not assigned");
         };
-        assert_eq!(line2, "Tobin Ashgrove");
-        assert!(matches!(
-            assign_card(&mut fkm, 42, NEW_CARD),
-            UnixResponseData::Error { .. }
-        ));
-        assert!(matches!(
-            assign_card(&mut fkm, 42, 69420),
-            UnixResponseData::Error { .. }
-        ));
+        assert_eq!(line2, PERSON);
+        assert_eq!(
+            error_message(assign_card(&mut fkm, 42, NEW_CARD)),
+            "Card already assigned"
+        );
+        assert_eq!(
+            error_message(assign_card(&mut fkm, 42, 69420)),
+            "Card already assigned"
+        );
+
+        // the new card now works like the person's own
+        let reply = fkm.handle(UnixRequest {
+            tag: Some(8),
+            data: UnixRequestData::PersonInfo {
+                card_id: NEW_CARD.to_string(),
+                is_competitor: true,
+                esp_id: 1,
+            },
+        });
+        let Some(UnixResponseData::PersonInfoResp { name, .. }) = reply.and_then(|r| r.data) else {
+            panic!("assigned card not known");
+        };
+        assert_eq!(name, PERSON);
 
         let cmd = serde_json::from_value(json!({"cmd": "card_assign_mode", "espId": 42})).unwrap();
         fkm.command(cmd);
@@ -806,6 +845,10 @@ mod tests {
             rx.try_recv().expect("card mode off pushed").data,
             Some(UnixResponseData::CardAssignMode { enabled: false, .. })
         ));
+        assert_eq!(
+            error_message(assign_card(&mut fkm, 42, 1)),
+            "Station is not assigning cards"
+        );
     }
 
     #[test]
