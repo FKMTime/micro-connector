@@ -32,9 +32,8 @@ The `e2e` executable name is retained for firmware sim scripts; `E2E_SIM` is no 
 Drive device inputs through the firmware simulator's bus models.
 The control commands `hold_reply` and `release_reply` (with `espId`) hold the next attempt's
 answer while still recording the attempt, then deliver it with its original request tag.
-`card_assign_mode` (with `espId` and the `name` of a person in `tests.json`, or without `name`
-to turn it off) puts a station in card mode for that person; a card tapped on it becomes theirs
-unless it belongs to someone already. The station leaves card mode after 90 seconds by itself.
+`card_assign_mode` (with `espId` and `name`, or without `name` to turn it off) puts a station
+in card mode for that person; a card tapped on it is assigned unless it belongs to someone already.
 
 ## License
 
