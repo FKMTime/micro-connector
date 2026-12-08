@@ -435,6 +435,26 @@ async fn process_untagged_response(data: UnixResponseData, state: &SharedAppStat
                 )
                 .await;
         }
+        UnixResponseData::CardAssignMode {
+            esp_id,
+            enabled,
+            line1,
+            line2,
+            lease_seconds,
+        } => {
+            // the station's LCD only shows ASCII, and the name comes from the competitor list
+            let packet = TimerPacket {
+                tag: None,
+                data: TimerPacketInner::CardAssignMode {
+                    enabled,
+                    line1: unidecode::unidecode(&line1),
+                    line2: unidecode::unidecode(&line2),
+                    lease_s: lease_seconds,
+                },
+            };
+
+            state.send_timer_packet(esp_id, packet).await;
+        }
         UnixResponseData::SetDeviceSettings { devices, volume } => {
             for esp_id in devices {
                 state
@@ -521,6 +541,31 @@ mod tests {
         };
 
         assert!(process_untagged_response(set_volume, &state).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn card_assign_mode_goes_to_its_station_in_ascii() {
+        let state = SharedAppState::new(false).await;
+        let mut station = state.get_bc().await;
+        let mode: UnixResponse = serde_json::from_str(
+            r#"{"type":"CardAssignMode","data":{"espId":1,"enabled":true,"line1":"Assign card to","line2":"Zoë Łąkowska","leaseSeconds":90},"tag":null}"#,
+        )
+        .unwrap();
+
+        process_untagged_response(mode.data.unwrap(), &state)
+            .await
+            .unwrap();
+
+        let Ok(crate::structs::BroadcastPacket::Resp((esp_id, packet))) = station.try_recv() else {
+            panic!("nothing sent to the station");
+        };
+        assert_eq!(esp_id, 1);
+        assert_eq!(
+            serde_json::to_value(&packet).unwrap(),
+            serde_json::json!({"data": {"card_assign_mode": {
+                "enabled": true, "line1": "Assign card to", "line2": "Zoe Lakowska", "lease_s": 90,
+            }}})
+        );
     }
 
     #[tokio::test(start_paused = true)]

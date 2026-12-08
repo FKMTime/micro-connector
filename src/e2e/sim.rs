@@ -12,6 +12,9 @@
 //! "standard"|"extra_given","value":..,"penalty":..,"noCards":false}`, `{"cmd":"delete",
 //! "sessionId":..}`, `{"cmd":"drop_reply","espId":..}` (the next attempt of that device is entered
 //! but never answered), or `hold_reply` / `release_reply` with `espId` to deliver a success later.
+//! `{"cmd":"card_assign_mode","espId":..,"name":..}` picks a station as the card scanner for that
+//! person (SPEC-015), and without `name` takes it out of card mode; a card tapped on it is then
+//! assigned unless it belongs to someone already.
 //! Every request with its answer, push and command is appended to `E2E_LOG`
 //! (JSON lines: `{"ms","req","resp"}`, `{"ms","push"}`, `{"ms","ctl","result"}`).
 
@@ -134,7 +137,14 @@ enum Command {
     ReleaseReply {
         esp_id: u32,
     },
+    CardAssignMode {
+        esp_id: u32,
+        name: Option<String>,
+    },
 }
+
+/// How long a station stays in card mode without being renewed
+const CARD_ASSIGN_LEASE_SECONDS: u32 = 90;
 
 type Reply = Result<UnixResponseData, (&'static str, bool)>;
 
@@ -145,6 +155,10 @@ struct Fkm {
     attempts: Vec<Attempt>,
     drop_replies: Vec<u32>,
     held_replies: HashMap<u32, Option<UnixResponse>>,
+    /// Stations in card mode, with the person a tapped card goes to
+    card_scanners: HashMap<u32, String>,
+    /// Cards assigned in card mode, with their person
+    assigned_cards: HashMap<u64, String>,
     log: std::fs::File,
     /// the connected micro-connector (FKMTime pushes to every socket; one is enough here)
     out: Option<UnboundedSender<UnixResponse>>,
@@ -226,6 +240,9 @@ impl Fkm {
                 is_competitor,
                 ..
             } => self.person_info(card_id, *is_competitor),
+            UnixRequestData::AssignCard {
+                esp_id, card_id, ..
+            } => self.assign_card(*esp_id, card_id),
             UnixRequestData::EnterAttempt { esp_id, .. } => {
                 if let Some(i) = self.drop_replies.iter().position(|e| e == esp_id) {
                     self.drop_replies.remove(i);
@@ -321,6 +338,42 @@ impl Fkm {
             gender: "Male".to_string(),
             can_compete: person.can_compete,
             possible_groups: open,
+        })
+    }
+
+    fn assign_card(&mut self, esp_id: u32, card_id: &str) -> Reply {
+        let Some(name) = self.card_scanners.get(&esp_id).cloned() else {
+            return Err(("Station is not assigning cards", false));
+        };
+        let Ok(card_id) = card_id.parse::<u64>() else {
+            return Err(("Wrong card", false));
+        };
+        if self.competition.cards.contains_key(&card_id)
+            || self.assigned_cards.contains_key(&card_id)
+        {
+            return Err(("Card already assigned", false));
+        }
+
+        self.assigned_cards.insert(card_id, name.clone());
+        Ok(UnixResponseData::AssignCardResp {
+            line1: "Card assigned".to_string(),
+            line2: name,
+        })
+    }
+
+    /// The organizer picks (or releases) a station as the card scanner on the panel.
+    fn card_assign_mode(&mut self, esp_id: u32, name: Option<&str>) -> bool {
+        let enabled = name.is_some();
+        match name {
+            Some(name) => self.card_scanners.insert(esp_id, name.to_string()),
+            None => self.card_scanners.remove(&esp_id),
+        };
+        self.push(UnixResponseData::CardAssignMode {
+            esp_id,
+            enabled,
+            line1: if enabled { "Assign card to" } else { "" }.to_string(),
+            line2: name.unwrap_or_default().to_string(),
+            lease_seconds: CARD_ASSIGN_LEASE_SECONDS,
         })
     }
 
@@ -479,6 +532,9 @@ impl Fkm {
                     .is_some_and(|out| out.send(packet).is_ok())),
                 None => Err("no held reply for this device"),
             },
+            Command::CardAssignMode { esp_id, name } => {
+                Ok(self.card_assign_mode(*esp_id, name.as_deref()))
+            }
         };
         let result = match result {
             Ok(delivered) => json!({ "ok": true, "delivered": delivered }),
@@ -563,6 +619,8 @@ pub async fn run(socket_path: &str, tests_json: &[u8]) -> Result<()> {
         attempts: Vec::new(),
         drop_replies: Vec::new(),
         held_replies: HashMap::new(),
+        card_scanners: HashMap::new(),
+        assigned_cards: HashMap::new(),
         log,
         out: None,
     }));
@@ -666,12 +724,11 @@ async fn control_task(listener: UnixListener, fkm: Arc<Mutex<Fkm>>) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn held_success_is_entered_once_and_released_with_its_original_tag() {
+    fn fkm() -> (Fkm, tokio::sync::mpsc::UnboundedReceiver<UnixResponse>) {
         let config: SimConfig = serde_json::from_str(include_str!("../../tests.json"))
             .expect("valid bundled competition fixture");
-        let (tx, mut rx) = unbounded_channel();
-        let mut fkm = Fkm {
+        let (tx, rx) = unbounded_channel();
+        let fkm = Fkm {
             competition: CompetitionConfig {
                 groups: config.groups,
                 cards: config.cards,
@@ -681,12 +738,79 @@ mod tests {
             attempts: Vec::new(),
             drop_replies: Vec::new(),
             held_replies: HashMap::new(),
+            card_scanners: HashMap::new(),
+            assigned_cards: HashMap::new(),
             log: std::fs::OpenOptions::new()
                 .write(true)
                 .open("/dev/null")
                 .expect("test log"),
             out: Some(tx),
         };
+        (fkm, rx)
+    }
+
+    fn assign_card(fkm: &mut Fkm, esp_id: u32, card_id: u64) -> UnixResponseData {
+        let reply = fkm.handle(UnixRequest {
+            tag: Some(7),
+            data: UnixRequestData::AssignCard {
+                esp_id,
+                card_id: card_id.to_string(),
+                signed: true,
+            },
+        });
+        reply.and_then(|r| r.data).expect("tagged reply")
+    }
+
+    #[test]
+    fn card_mode_assigns_a_new_card_to_the_picked_person() {
+        let (mut fkm, mut rx) = fkm();
+        const NEW_CARD: u64 = 3_735_928_559;
+
+        assert!(matches!(
+            assign_card(&mut fkm, 42, NEW_CARD),
+            UnixResponseData::Error { .. }
+        ));
+
+        let cmd = serde_json::from_value(json!({
+            "cmd": "card_assign_mode", "espId": 42, "name": "Tobin Ashgrove"
+        }))
+        .unwrap();
+        assert_eq!(fkm.command(cmd)["delivered"], true);
+        let push = rx.try_recv().expect("card mode pushed");
+        assert!(matches!(
+            push.data,
+            Some(UnixResponseData::CardAssignMode {
+                esp_id: 42,
+                enabled: true,
+                ..
+            })
+        ));
+
+        let UnixResponseData::AssignCardResp { line2, .. } = assign_card(&mut fkm, 42, NEW_CARD)
+        else {
+            panic!("card not assigned");
+        };
+        assert_eq!(line2, "Tobin Ashgrove");
+        assert!(matches!(
+            assign_card(&mut fkm, 42, NEW_CARD),
+            UnixResponseData::Error { .. }
+        ));
+        assert!(matches!(
+            assign_card(&mut fkm, 42, 69420),
+            UnixResponseData::Error { .. }
+        ));
+
+        let cmd = serde_json::from_value(json!({"cmd": "card_assign_mode", "espId": 42})).unwrap();
+        fkm.command(cmd);
+        assert!(matches!(
+            rx.try_recv().expect("card mode off pushed").data,
+            Some(UnixResponseData::CardAssignMode { enabled: false, .. })
+        ));
+    }
+
+    #[test]
+    fn held_success_is_entered_once_and_released_with_its_original_tag() {
+        let (mut fkm, mut rx) = fkm();
         assert_eq!(fkm.command(Command::HoldReply { esp_id: 42 })["ok"], true);
         let reply = fkm.handle(UnixRequest {
             tag: Some(7),

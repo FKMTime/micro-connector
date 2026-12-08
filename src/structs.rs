@@ -106,6 +106,23 @@ pub enum TimerPacketInner {
         volume: Option<u8>,
     },
     DumpCrashLog,
+    /// Card mode (SPEC-015): while enabled, the station shows the two lines and sends each card
+    /// tapped on it as `AssignCardRequest`; it leaves the mode by itself after `lease_s`.
+    CardAssignMode {
+        enabled: bool,
+        line1: String,
+        line2: String,
+        lease_s: u32,
+    },
+    AssignCardRequest {
+        card_id: u64,
+        signed: bool,
+        sign_key: u32,
+    },
+    AssignCardResponse {
+        line1: String,
+        line2: String,
+    },
 
     // packet for end to end testing
     TestPacket(TestPacketData),
@@ -444,6 +461,65 @@ mod tests {
             sound_enabled: Some(true),
         };
         assert!(!state.station_sound_enabled(Some(&unmuted)));
+    }
+
+    #[test]
+    fn card_assign_mode_reaches_the_station_as_snake_case() {
+        let packet = TimerPacket {
+            tag: None,
+            data: TimerPacketInner::CardAssignMode {
+                enabled: true,
+                line1: "Assign card to".to_string(),
+                line2: "Tobin Ashgrove".to_string(),
+                lease_s: 90,
+            },
+        };
+
+        assert_eq!(
+            serde_json::to_value(&packet).unwrap(),
+            serde_json::json!({"data": {"card_assign_mode": {
+                "enabled": true, "line1": "Assign card to", "line2": "Tobin Ashgrove", "lease_s": 90,
+            }}})
+        );
+    }
+
+    #[test]
+    fn assign_card_request_is_read_from_the_station() {
+        let packet: TimerPacket = serde_json::from_str(
+            r#"{"tag":7,"data":{"assign_card_request":{"card_id":3735928559,"signed":true,"sign_key":1234}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(packet.tag, Some(7));
+        let TimerPacketInner::AssignCardRequest {
+            card_id,
+            signed,
+            sign_key,
+        } = packet.data
+        else {
+            panic!("not AssignCardRequest: {:?}", packet.data);
+        };
+        assert_eq!(card_id, 3_735_928_559);
+        assert!(signed);
+        assert_eq!(sign_key, 1234);
+    }
+
+    #[test]
+    fn assign_card_response_keeps_the_request_tag() {
+        let packet = TimerPacket {
+            tag: Some(7),
+            data: TimerPacketInner::AssignCardResponse {
+                line1: "Card assigned".to_string(),
+                line2: "Tobin Ashgrove".to_string(),
+            },
+        };
+
+        assert_eq!(
+            serde_json::to_value(&packet).unwrap(),
+            serde_json::json!({"tag": 7, "data": {"assign_card_response": {
+                "line1": "Card assigned", "line2": "Tobin Ashgrove",
+            }}})
+        );
     }
 
     #[test]

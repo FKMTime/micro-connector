@@ -367,6 +367,47 @@ async fn on_timer_response(
 
             return Ok(Some(response));
         }
+        TimerPacketInner::AssignCardRequest {
+            card_id,
+            signed,
+            sign_key,
+        } => {
+            let Some(device_settings) = state
+                .inner
+                .read()
+                .await
+                .devices_settings
+                .get(&esp_id)
+                .cloned()
+            else {
+                return Err(anyhow::anyhow!("Device not added"));
+            };
+
+            if let Some(dev_sign_key) = device_settings.sign_key
+                && dev_sign_key != sign_key
+            {
+                return Err(anyhow::anyhow!("Wrong sign key!"));
+            }
+
+            trace!("Assign card: {card_id} {esp_id:X} signed: {signed}");
+            let data = match crate::socket::api::assign_card(esp_id, card_id, signed).await {
+                // the station's LCD only shows ASCII, and line2 carries the person's name
+                Ok((line1, line2)) => TimerPacketInner::AssignCardResponse {
+                    line1: unidecode::unidecode(&line1),
+                    line2: unidecode::unidecode(&line2),
+                },
+                // there is no attempt to reset in card mode
+                Err(e) => TimerPacketInner::ApiError {
+                    error: e.message,
+                    should_reset_time: false,
+                },
+            };
+
+            return Ok(Some(TimerPacket {
+                tag: response.tag,
+                data,
+            }));
+        }
         TimerPacketInner::Solve {
             solve_time,
             penalty,
@@ -811,6 +852,69 @@ mod tests {
             frame
                 .to_text()
                 .is_ok_and(|t| t.contains(r#""tag":7"#) && t.contains("Attempt entered"))
+        })
+        .await;
+
+        // a card tapped in card mode goes to the backend and its answer back with the same tag
+        let assign = serde_json::json!({"tag": 9, "data": {"assign_card_request": {
+            "card_id": 3_735_928_559u64, "signed": true, "sign_key": 0,
+        }}});
+        device
+            .send(tungstenite::Message::text(assign.to_string()))
+            .await
+            .unwrap();
+        let request: serde_json::Value =
+            serde_json::from_str(&read_request(&mut backend).await).unwrap();
+        assert_eq!(request["type"], "AssignCard");
+        assert_eq!(
+            request["data"],
+            serde_json::json!({"espId": DEVICE_ID, "cardId": "3735928559", "signed": true})
+        );
+        let reply = serde_json::json!({"tag": request["tag"], "type": "AssignCardResp",
+            "data": {"line1": "Card assigned", "line2": "Zoë Łąkowska"}});
+        backend
+            .write_all(reply.to_string().as_bytes())
+            .await
+            .unwrap();
+        backend.write_u8(0).await.unwrap();
+        wait_for_frame(&mut device, |frame| {
+            let Ok(packet) =
+                serde_json::from_str::<serde_json::Value>(frame.to_text().unwrap_or(""))
+            else {
+                return false;
+            };
+            packet["tag"] == 9
+                && packet["data"]["assign_card_response"]
+                    == serde_json::json!({"line1": "Card assigned", "line2": "Zoe Lakowska"})
+        })
+        .await;
+
+        // the backend's error reaches the station as an ApiError with the request's tag
+        let assign = serde_json::json!({"tag": 10, "data": {"assign_card_request": {
+            "card_id": 3_735_928_559u64, "signed": false, "sign_key": 0,
+        }}});
+        device
+            .send(tungstenite::Message::text(assign.to_string()))
+            .await
+            .unwrap();
+        let request: serde_json::Value =
+            serde_json::from_str(&read_request(&mut backend).await).unwrap();
+        assert_eq!(request["data"]["signed"], false);
+        let reply = serde_json::json!({"tag": request["tag"], "type": "Error",
+            "data": {"message": "Card already assigned", "shouldResetTime": true}});
+        backend
+            .write_all(reply.to_string().as_bytes())
+            .await
+            .unwrap();
+        backend.write_u8(0).await.unwrap();
+        wait_for_frame(&mut device, |frame| {
+            let Ok(packet) = serde_json::from_str::<serde_json::Value>(frame.to_text().unwrap_or(""))
+            else {
+                return false;
+            };
+            packet["tag"] == 10
+                && packet["data"]["api_error"]
+                    == serde_json::json!({"error": "Card already assigned", "should_reset_time": false})
         })
         .await;
 
