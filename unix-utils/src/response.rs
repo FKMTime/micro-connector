@@ -75,6 +75,19 @@ pub enum UnixResponseData {
         devices: Vec<u32>,
         volume: Option<u8>,
     },
+    /// Puts one station in or out of card mode (SPEC-015), where a tapped card is assigned to
+    /// the person named on its screen. The station leaves it by itself after `lease_seconds`.
+    CardAssignMode {
+        esp_id: u32,
+        enabled: bool,
+        line1: String,
+        line2: String,
+        lease_seconds: u32,
+    },
+    AssignCardResp {
+        line1: String,
+        line2: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -179,6 +192,46 @@ mod tests {
 
         assert_eq!(device_json["data"]["ws_url"], "wss://10.0.0.1:8080");
         assert!(device_json["data"].get("wsUrl").is_none());
+    }
+
+    #[test]
+    fn card_assign_mode_is_read_from_the_backend() {
+        let resp: UnixResponse = serde_json::from_str(
+            r#"{"type":"CardAssignMode","data":{"espId":1,"enabled":true,"line1":"Assign card to","line2":"Tobin Ashgrove","leaseSeconds":90},"tag":null}"#,
+        )
+        .unwrap();
+
+        assert_eq!(resp.tag, None);
+        let Some(UnixResponseData::CardAssignMode {
+            esp_id,
+            enabled,
+            line1,
+            line2,
+            lease_seconds,
+        }) = resp.data
+        else {
+            panic!("not CardAssignMode: {:?}", resp.data);
+        };
+        assert_eq!(esp_id, 1);
+        assert!(enabled);
+        assert_eq!(line1, "Assign card to");
+        assert_eq!(line2, "Tobin Ashgrove");
+        assert_eq!(lease_seconds, 90);
+    }
+
+    #[test]
+    fn assign_card_resp_is_read_with_its_tag() {
+        let resp: UnixResponse = serde_json::from_str(
+            r#"{"type":"AssignCardResp","data":{"line1":"Card assigned","line2":"Tobin Ashgrove"},"tag":7}"#,
+        )
+        .unwrap();
+
+        assert_eq!(resp.tag, Some(7));
+        let Some(UnixResponseData::AssignCardResp { line1, line2 }) = resp.data else {
+            panic!("not AssignCardResp: {:?}", resp.data);
+        };
+        assert_eq!(line1, "Card assigned");
+        assert_eq!(line2, "Tobin Ashgrove");
     }
 
     #[test]

@@ -82,4 +82,37 @@ pub enum UnixRequestData {
         esp_id: u32,
         snapshot: SnapshotData,
     },
+    /// A card tapped on a station in card mode (SPEC-015): the backend assigns it to the person
+    /// the organizer picked in the panel.
+    AssignCard {
+        esp_id: u32,
+        card_id: String,
+        signed: bool,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assign_card_is_tagged_and_camel_case() {
+        let req = UnixRequest {
+            tag: Some(7),
+            data: UnixRequestData::AssignCard {
+                esp_id: 1,
+                card_id: 3_735_928_559u64.to_string(),
+                signed: true,
+            },
+        };
+
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({
+                "type": "AssignCard",
+                "tag": 7,
+                "data": {"espId": 1, "cardId": "3735928559", "signed": true},
+            })
+        );
+    }
 }

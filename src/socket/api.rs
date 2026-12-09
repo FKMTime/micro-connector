@@ -61,6 +61,30 @@ pub async fn get_competitor_info(
     })
 }
 
+/// Assigns a card tapped on a station in card mode; returns the two lines to show on it.
+pub async fn assign_card(
+    esp_id: u32,
+    card_id: u64,
+    signed: bool,
+) -> Result<(String, String), UnixError> {
+    let res = crate::UNIX_SOCKET
+        .send_tagged_request(UnixRequestData::AssignCard {
+            esp_id,
+            card_id: card_id.to_string(),
+            signed,
+        })
+        .await?;
+
+    if let UnixResponseData::AssignCardResp { line1, line2 } = res {
+        return Ok((line1, line2));
+    }
+
+    Err(UnixError {
+        message: "Operation failed!".to_string(),
+        should_reset_time: false,
+    })
+}
+
 // For now, dont parse response (but its there)
 pub async fn mark_attendance(esp_id: u32, card_id: u64) -> Result<(), UnixError> {
     crate::UNIX_SOCKET
