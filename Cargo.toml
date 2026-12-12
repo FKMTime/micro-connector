@@ -34,7 +34,7 @@ uuid = { version = "1.23.1", features= ["serde"] }
 rand = "0.10.1"
 unix-utils = { path = "./unix-utils" }
 crc32fast = "1.5.0"
-base64 = "0.22.1"
+base64 = "0.23.1"
 unidecode = "0.3.0"
 axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 rustls = { version = "0.23.40", features = ["ring"], default-features = false }
