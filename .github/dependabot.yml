@@ -1,0 +1,62 @@
+# Dependency updates.
+#
+# Monthly and grouped, so a month of updates is one dev PR and one production
+# PR per ecosystem, plus a PR per major, instead of a dozen PRs each running
+# the image build. The cooldown keeps a release out of a PR until it is a week
+# old (two for a major): hijacked releases are usually spotted and pulled
+# within days. Security updates ignore both the schedule and the cooldown and
+# arrive at once, grouped.
+#
+# No docker or docker-compose entry: the Dockerfile builds on rust:alpine and
+# alpine:latest and docker-compose.yml pulls :latest tags, so there is no
+# version to bump.
+version: 2
+updates:
+  # The root manifest and its path dependency unix-utils share one Cargo.lock.
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: monthly
+      day: monday # ignored for monthly; kept for readability
+      time: "06:00"
+      timezone: Europe/Warsaw
+    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    groups:
+      dev-dependencies:
+        dependency-type: development
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      production-minor-patch:
+        dependency-type: production
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      # Security fixes arrive at once, regardless of schedule and cooldown;
+      # grouped, so a burst of advisories is one PR, not five CI runs.
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Warsaw
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    groups:
+      github-actions:
+        patterns:
+          - "*"

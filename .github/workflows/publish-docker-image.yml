@@ -22,6 +22,9 @@ on:
       - Dockerfile
       - .dockerignore
       - .github/workflows/publish-docker-image.yml
+  # Dependabot auto-merge starts it after merging: a GITHUB_TOKEN merge fires
+  # no push workflows
+  workflow_dispatch:
 
 # a newer push supersedes the image being built; queued runs also stop racing for the cache
 concurrency:
