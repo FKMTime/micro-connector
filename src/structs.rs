@@ -73,7 +73,7 @@ pub enum TimerPacketInner {
         sign_key: u32,
 
         /// Sent when a phone is tapped instead of a card.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         phone: Option<PhoneProof>,
     },
     CardInfoResponse {
@@ -134,7 +134,8 @@ pub enum TimerPacketInner {
     TestAck(SnapshotData),
 }
 
-/// Proof a phone tapped on a station sends with its id. Passed to the backend as is.
+/// Proof a phone tapped on a station sends with its id: checked for length and passed to the
+/// backend hex-encoded.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct PhoneProof {
     /// Compressed P-256 public key, 33 bytes
@@ -156,12 +157,6 @@ impl PhoneProof {
             || self.nonce.len() != Self::NONCE_LEN
             || self.signature.len() != Self::SIGNATURE_LEN
         {
-            tracing::warn!(
-                public_key_len = self.public_key.len(),
-                nonce_len = self.nonce.len(),
-                signature_len = self.signature.len(),
-                "Dropping phone proof with wrong field lengths"
-            );
             return None;
         }
 
@@ -582,9 +577,11 @@ mod tests {
             "03000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
         );
         assert_eq!(unix.nonce, "fe".repeat(16));
-        assert_eq!(unix.signature.len(), 128);
-        assert!(unix.signature.starts_with("000102"));
-        assert!(unix.signature.ends_with("3d3e3f"));
+        assert_eq!(
+            unix.signature,
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+             202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+        );
     }
 
     #[test]

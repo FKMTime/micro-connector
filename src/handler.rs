@@ -322,13 +322,42 @@ async fn on_timer_response(
                 return Err(anyhow::anyhow!("Wrong sign key!"));
             }
 
-            let phone = phone.and_then(|p| p.to_unix());
+            let phone = match phone {
+                None => None,
+                Some(proof) => match proof.to_unix() {
+                    Some(proof) => Some(proof),
+                    None => {
+                        tracing::warn!(
+                            file = format!("device_{esp_id:X}"),
+                            card_id,
+                            public_key_len = proof.public_key.len(),
+                            nonce_len = proof.nonce.len(),
+                            signature_len = proof.signature.len(),
+                            "Phone proof with wrong field lengths, tap rejected"
+                        );
+                        return Ok(Some(TimerPacket {
+                            tag: response.tag,
+                            data: TimerPacketInner::ApiError {
+                                error: "Phone tap failed, try again".to_string(),
+                                should_reset_time: false,
+                            },
+                        }));
+                    }
+                },
+            };
+
             let attendance_device = attendance_device.unwrap_or(false);
             if attendance_device {
-                _ = crate::socket::api::mark_attendance(esp_id, card_id, phone).await;
+                let data = match crate::socket::api::mark_attendance(esp_id, card_id, phone).await {
+                    Ok(()) => TimerPacketInner::AttendanceMarked,
+                    Err(e) => TimerPacketInner::ApiError {
+                        error: e.message,
+                        should_reset_time: e.should_reset_time,
+                    },
+                };
                 return Ok(Some(TimerPacket {
                     tag: response.tag,
-                    data: TimerPacketInner::AttendanceMarked,
+                    data,
                 }));
             }
 
@@ -920,6 +949,121 @@ mod tests {
                     == serde_json::json!({"error": "Card already assigned", "should_reset_time": false})
         })
         .await;
+
+        // a phone's proof goes to the backend hex-encoded, for a competitor and for attendance
+        let mut public_key = vec![0x02];
+        public_key.extend([0xab; 32]);
+        let phone = serde_json::json!({
+            "public_key": public_key, "nonce": vec![0x01; 16], "signature": vec![0xcd; 64],
+        });
+        let phone_hex = serde_json::json!({
+            "publicKey": format!("02{}", "ab".repeat(32)),
+            "nonce": "01".repeat(16),
+            "signature": "cd".repeat(64),
+        });
+
+        let tap = serde_json::json!({"tag": 11, "data": {"card_info_request": {
+            "card_id": 42, "is_competitor": true, "sign_key": 0, "phone": phone,
+        }}});
+        device
+            .send(tungstenite::Message::text(tap.to_string()))
+            .await
+            .unwrap();
+        let request: serde_json::Value =
+            serde_json::from_str(&read_request(&mut backend).await).unwrap();
+        assert_eq!(request["type"], "PersonInfo");
+        assert_eq!(request["data"]["phone"], phone_hex);
+        let reply = serde_json::json!({"tag": request["tag"], "type": "Error",
+            "data": {"message": "Phone not linked", "shouldResetTime": false}});
+        backend
+            .write_all(reply.to_string().as_bytes())
+            .await
+            .unwrap();
+        backend.write_u8(0).await.unwrap();
+        wait_for_frame(&mut device, |frame| {
+            frame
+                .to_text()
+                .is_ok_and(|t| t.contains(r#""tag":11"#) && t.contains("Phone not linked"))
+        })
+        .await;
+
+        let tap = serde_json::json!({"tag": 12, "data": {"card_info_request": {
+            "card_id": 42, "is_competitor": true, "attendance_device": true, "sign_key": 0,
+            "phone": phone,
+        }}});
+        device
+            .send(tungstenite::Message::text(tap.to_string()))
+            .await
+            .unwrap();
+        let request: serde_json::Value =
+            serde_json::from_str(&read_request(&mut backend).await).unwrap();
+        assert_eq!(request["type"], "CreateAttendance");
+        assert_eq!(request["data"]["phone"], phone_hex);
+        let reply = serde_json::json!({"tag": request["tag"], "type": "Empty"});
+        backend
+            .write_all(reply.to_string().as_bytes())
+            .await
+            .unwrap();
+        backend.write_u8(0).await.unwrap();
+        wait_for_frame(&mut device, |frame| {
+            frame
+                .to_text()
+                .is_ok_and(|t| t.contains(r#""tag":12"#) && t.contains("attendance_marked"))
+        })
+        .await;
+
+        // the backend refusing attendance reaches the station as an ApiError
+        let tap = serde_json::json!({"tag": 13, "data": {"card_info_request": {
+            "card_id": 42, "is_competitor": true, "attendance_device": true, "sign_key": 0,
+        }}});
+        device
+            .send(tungstenite::Message::text(tap.to_string()))
+            .await
+            .unwrap();
+        let request: serde_json::Value =
+            serde_json::from_str(&read_request(&mut backend).await).unwrap();
+        assert_eq!(request["type"], "CreateAttendance");
+        assert!(request["data"].get("phone").is_none());
+        let reply = serde_json::json!({"tag": request["tag"], "type": "Error",
+            "data": {"message": "Card not found", "shouldResetTime": false}});
+        backend
+            .write_all(reply.to_string().as_bytes())
+            .await
+            .unwrap();
+        backend.write_u8(0).await.unwrap();
+        wait_for_frame(&mut device, |frame| {
+            let Ok(packet) =
+                serde_json::from_str::<serde_json::Value>(frame.to_text().unwrap_or(""))
+            else {
+                return false;
+            };
+            packet["tag"] == 13
+                && packet["data"]["api_error"]
+                    == serde_json::json!({"error": "Card not found", "should_reset_time": false})
+        })
+        .await;
+
+        // a proof with the wrong lengths is refused at the station and never reaches the backend
+        let tap = serde_json::json!({"tag": 14, "data": {"card_info_request": {
+            "card_id": 42, "is_competitor": true, "sign_key": 0,
+            "phone": {"public_key": vec![2; 32], "nonce": vec![1; 16], "signature": vec![3; 64]},
+        }}});
+        device
+            .send(tungstenite::Message::text(tap.to_string()))
+            .await
+            .unwrap();
+        wait_for_frame(&mut device, |frame| {
+            let Ok(packet) = serde_json::from_str::<serde_json::Value>(frame.to_text().unwrap_or(""))
+            else {
+                return false;
+            };
+            packet["tag"] == 14
+                && packet["data"]["api_error"]
+                    == serde_json::json!({"error": "Phone tap failed, try again", "should_reset_time": false})
+        })
+        .await;
+        let nothing_sent = timeout(Duration::from_millis(200), read_request(&mut backend)).await;
+        assert!(nothing_sent.is_err(), "the refused tap reached the backend");
 
         // ServerStatus parked on the state lock must not take outgoing requests down with it
         let reader = state.inner.read().await;
