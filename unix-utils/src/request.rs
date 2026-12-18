@@ -9,6 +9,18 @@ pub struct UnixRequest {
     pub data: UnixRequestData,
 }
 
+/// Proof sent by a phone tapped on a station, as lowercase hex.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnixPhoneProof {
+    /// Compressed P-256 public key, 33 bytes
+    pub public_key: String,
+    /// 16 bytes
+    pub nonce: String,
+    /// r and s, 64 bytes
+    pub signature: String,
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(tag = "type", content = "data")]
 #[serde(rename_all_fields = "camelCase")]
@@ -17,11 +29,15 @@ pub enum UnixRequestData {
         card_id: String,
         is_competitor: bool,
         esp_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phone: Option<UnixPhoneProof>,
     },
     AutoSetupSettings,
     CreateAttendance {
         card_id: String,
         esp_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phone: Option<UnixPhoneProof>,
     },
     EnterAttempt {
         value: u64,
@@ -113,6 +129,76 @@ mod tests {
                 "tag": 7,
                 "data": {"espId": 1, "cardId": "3735928559", "signed": true},
             })
+        );
+    }
+
+    fn phone() -> UnixPhoneProof {
+        UnixPhoneProof {
+            public_key: format!("02{}", "ab".repeat(32)),
+            nonce: "01".repeat(16),
+            signature: "cd".repeat(64),
+        }
+    }
+
+    #[test]
+    fn person_info_sends_the_phone_proof_in_camel_case() {
+        let data = UnixRequestData::PersonInfo {
+            card_id: "123".to_string(),
+            is_competitor: true,
+            esp_id: 1,
+            phone: Some(phone()),
+        };
+
+        assert_eq!(
+            serde_json::to_value(&data).unwrap()["data"],
+            serde_json::json!({
+                "cardId": "123",
+                "isCompetitor": true,
+                "espId": 1,
+                "phone": {
+                    "publicKey": format!("02{}", "ab".repeat(32)),
+                    "nonce": "01".repeat(16),
+                    "signature": "cd".repeat(64),
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn create_attendance_sends_the_phone_proof() {
+        let data = UnixRequestData::CreateAttendance {
+            card_id: "123".to_string(),
+            esp_id: 1,
+            phone: Some(phone()),
+        };
+
+        assert_eq!(
+            serde_json::to_value(&data).unwrap()["data"]["phone"]["publicKey"],
+            serde_json::json!(format!("02{}", "ab".repeat(32)))
+        );
+    }
+
+    #[test]
+    fn card_requests_leave_the_phone_field_out() {
+        let person_info = UnixRequestData::PersonInfo {
+            card_id: "123".to_string(),
+            is_competitor: false,
+            esp_id: 1,
+            phone: None,
+        };
+        let attendance = UnixRequestData::CreateAttendance {
+            card_id: "123".to_string(),
+            esp_id: 1,
+            phone: None,
+        };
+
+        assert_eq!(
+            serde_json::to_value(&person_info).unwrap()["data"],
+            serde_json::json!({"cardId": "123", "isCompetitor": false, "espId": 1})
+        );
+        assert_eq!(
+            serde_json::to_value(&attendance).unwrap()["data"],
+            serde_json::json!({"cardId": "123", "espId": 1})
         );
     }
 }

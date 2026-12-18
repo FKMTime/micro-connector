@@ -2,7 +2,7 @@ use crate::{log_packet::LogPacket, station_link::StationLink};
 use anyhow::Result;
 use unix_utils::{
     SnapshotData, UnixError,
-    request::UnixRequestData,
+    request::{UnixPhoneProof, UnixRequestData},
     response::{PossibleGroup, UnixResponseData},
 };
 
@@ -23,12 +23,14 @@ pub async fn get_competitor_info(
     card_id: u64,
     esp_id: u32,
     is_competitor: bool,
+    phone: Option<UnixPhoneProof>,
 ) -> Result<CompetitorInfo, UnixError> {
     let res = crate::UNIX_SOCKET
         .send_tagged_request(UnixRequestData::PersonInfo {
             card_id: card_id.to_string(),
             is_competitor,
             esp_id,
+            phone,
         })
         .await?;
 
@@ -86,11 +88,16 @@ pub async fn assign_card(
 }
 
 // For now, dont parse response (but its there)
-pub async fn mark_attendance(esp_id: u32, card_id: u64) -> Result<(), UnixError> {
+pub async fn mark_attendance(
+    esp_id: u32,
+    card_id: u64,
+    phone: Option<UnixPhoneProof>,
+) -> Result<(), UnixError> {
     crate::UNIX_SOCKET
         .send_tagged_request(UnixRequestData::CreateAttendance {
             card_id: card_id.to_string(),
             esp_id,
+            phone,
         })
         .await
         .map(|_| ())
