@@ -303,6 +303,7 @@ async fn on_timer_response(
             is_competitor,
             attendance_device,
             sign_key,
+            phone,
         } => {
             let Some(device_settings) = state
                 .inner
@@ -321,9 +322,10 @@ async fn on_timer_response(
                 return Err(anyhow::anyhow!("Wrong sign key!"));
             }
 
+            let phone = phone.and_then(|p| p.to_unix());
             let attendance_device = attendance_device.unwrap_or(false);
             if attendance_device {
-                _ = crate::socket::api::mark_attendance(esp_id, card_id).await;
+                _ = crate::socket::api::mark_attendance(esp_id, card_id, phone).await;
                 return Ok(Some(TimerPacket {
                     tag: response.tag,
                     data: TimerPacketInner::AttendanceMarked,
@@ -334,6 +336,7 @@ async fn on_timer_response(
                 card_id,
                 esp_connect_info.id,
                 is_competitor,
+                phone,
             )
             .await
             {

@@ -6,6 +6,7 @@ use std::{
 };
 use unix_utils::{
     SnapshotData, TestPacketData,
+    request::UnixPhoneProof,
     response::{PossibleGroup, TranslationLocale},
 };
 
@@ -70,6 +71,10 @@ pub enum TimerPacketInner {
         attendance_device: Option<bool>,
 
         sign_key: u32,
+
+        /// Sent when a phone is tapped instead of a card.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phone: Option<PhoneProof>,
     },
     CardInfoResponse {
         card_id: u64,
@@ -127,6 +132,49 @@ pub enum TimerPacketInner {
     // packet for end to end testing
     TestPacket(TestPacketData),
     TestAck(SnapshotData),
+}
+
+/// Proof a phone tapped on a station sends with its id. Passed to the backend as is.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PhoneProof {
+    /// Compressed P-256 public key, 33 bytes
+    pub public_key: Vec<u8>,
+    /// 16 bytes
+    pub nonce: Vec<u8>,
+    /// r and s, 64 bytes
+    pub signature: Vec<u8>,
+}
+
+impl PhoneProof {
+    pub const PUBLIC_KEY_LEN: usize = 33;
+    pub const NONCE_LEN: usize = 16;
+    pub const SIGNATURE_LEN: usize = 64;
+
+    /// Hex-encodes the proof for the backend; `None` when a field has the wrong length.
+    pub fn to_unix(&self) -> Option<UnixPhoneProof> {
+        if self.public_key.len() != Self::PUBLIC_KEY_LEN
+            || self.nonce.len() != Self::NONCE_LEN
+            || self.signature.len() != Self::SIGNATURE_LEN
+        {
+            tracing::warn!(
+                public_key_len = self.public_key.len(),
+                nonce_len = self.nonce.len(),
+                signature_len = self.signature.len(),
+                "Dropping phone proof with wrong field lengths"
+            );
+            return None;
+        }
+
+        Some(UnixPhoneProof {
+            public_key: hex(&self.public_key),
+            nonce: hex(&self.nonce),
+            signature: hex(&self.signature),
+        })
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -481,6 +529,82 @@ mod tests {
                 "enabled": true, "line1": "Assign card to", "line2": "Tobin Ashgrove", "lease_s": 90,
             }}})
         );
+    }
+
+    fn phone_proof() -> PhoneProof {
+        let mut public_key = vec![0x03];
+        public_key.extend(0..32);
+        PhoneProof {
+            public_key,
+            nonce: vec![0xfe; 16],
+            signature: (0..64).collect(),
+        }
+    }
+
+    #[test]
+    fn card_info_request_reads_a_phone_proof() {
+        let proof = phone_proof();
+        let json = serde_json::json!({"tag": 3, "data": {"card_info_request": {
+            "card_id": 42, "is_competitor": true, "sign_key": 1234,
+            "phone": {
+                "public_key": proof.public_key,
+                "nonce": proof.nonce,
+                "signature": proof.signature,
+            },
+        }}});
+
+        let packet: TimerPacket = serde_json::from_value(json).unwrap();
+        let TimerPacketInner::CardInfoRequest { phone, .. } = packet.data else {
+            panic!("not CardInfoRequest: {:?}", packet.data);
+        };
+        assert_eq!(phone, Some(proof));
+    }
+
+    #[test]
+    fn card_info_request_without_a_phone_proof() {
+        let packet: TimerPacket = serde_json::from_str(
+            r#"{"data":{"card_info_request":{"card_id":42,"is_competitor":false,"attendance_device":true,"sign_key":1234}}}"#,
+        )
+        .unwrap();
+
+        let TimerPacketInner::CardInfoRequest { phone, .. } = packet.data else {
+            panic!("not CardInfoRequest: {:?}", packet.data);
+        };
+        assert_eq!(phone, None);
+    }
+
+    #[test]
+    fn phone_proof_is_hex_encoded_for_the_backend() {
+        let unix = phone_proof().to_unix().unwrap();
+
+        assert_eq!(
+            unix.public_key,
+            "03000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        );
+        assert_eq!(unix.nonce, "fe".repeat(16));
+        assert_eq!(unix.signature.len(), 128);
+        assert!(unix.signature.starts_with("000102"));
+        assert!(unix.signature.ends_with("3d3e3f"));
+    }
+
+    #[test]
+    fn phone_proof_with_a_wrong_length_is_dropped() {
+        let short_key = PhoneProof {
+            public_key: vec![0x02; 32],
+            ..phone_proof()
+        };
+        let long_nonce = PhoneProof {
+            nonce: vec![0; 17],
+            ..phone_proof()
+        };
+        let empty_signature = PhoneProof {
+            signature: vec![],
+            ..phone_proof()
+        };
+
+        assert_eq!(short_key.to_unix(), None);
+        assert_eq!(long_nonce.to_unix(), None);
+        assert_eq!(empty_signature.to_unix(), None);
     }
 
     #[test]
