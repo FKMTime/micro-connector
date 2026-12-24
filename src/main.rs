@@ -1,5 +1,6 @@
 use anyhow::Result;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+use unix_utils::request::BluetoothState;
 
 mod adapter;
 mod bluetooth;
@@ -45,10 +46,9 @@ async fn main() -> Result<()> {
     }
 
     if std::env::var("NO_BT").is_err() {
-        let res = bluetooth::start_bluetooth_task(state.clone()).await;
-        if let Err(e) = res {
-            tracing::error!("Cannot spawn bluetooth task: {e:?}");
-        }
+        bluetooth::start_bluetooth_task(state.clone()).await;
+    } else {
+        state.set_bluetooth(BluetoothState::Disabled);
     }
 
     watchers::spawn_watchers(state.clone()).await?;

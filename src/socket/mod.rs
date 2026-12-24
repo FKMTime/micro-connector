@@ -8,11 +8,11 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
-    sync::{OnceCell, RwLock, mpsc::UnboundedReceiver},
+    sync::{OnceCell, RwLock, mpsc::UnboundedReceiver, watch},
 };
 use unix_utils::{
     UnixError,
-    request::{UnixRequest, UnixRequestData},
+    request::{BluetoothState, UnixRequest, UnixRequestData},
     response::{TranslationLocale, TranslationRecord, UnixResponse, UnixResponseData},
 };
 
@@ -248,6 +248,10 @@ async fn inner_socket_task(
 ) -> Result<()> {
     let mut stream = UnixStream::connect(socket_path).await?;
 
+    // the backend forgets the state with the connection, so a new one starts by sending it
+    let mut bluetooth = state.watch_bluetooth();
+    send_bluetooth(&mut stream, &mut bluetooth).await?;
+
     let mut buf: Vec<u8> = Vec::with_capacity(512);
     loop {
         tokio::select! {
@@ -265,14 +269,42 @@ async fn inner_socket_task(
                     }
                 }
             }
+            Ok(()) = bluetooth.changed() => {
+                send_bluetooth(&mut stream, &mut bluetooth).await?;
+            }
             Some(recv) = rx.recv() => {
-                let bytes = serde_json::to_vec(&recv)?;
-
-                stream.write_all(&bytes).await?;
-                stream.write_u8(0x00).await?; // null byte separator
+                write_request(&mut stream, &recv).await?;
             }
         }
     }
+}
+
+/// Written straight from the state, past the request queue: one queued while the backend was away
+/// could be out of date by now.
+async fn send_bluetooth(
+    stream: &mut UnixStream,
+    state: &mut watch::Receiver<Option<BluetoothState>>,
+) -> Result<()> {
+    let latest = *state.borrow_and_update();
+    // nothing to report before the first check
+    let Some(bluetooth) = latest else {
+        return Ok(());
+    };
+
+    let req = UnixRequest {
+        tag: None,
+        data: UnixRequestData::ConnectorStatus { bluetooth },
+    };
+    tracing::info!(file = "unix", "Sending Unix Request: {req:?}");
+    write_request(stream, &req).await
+}
+
+async fn write_request(stream: &mut UnixStream, req: &UnixRequest) -> Result<()> {
+    let bytes = serde_json::to_vec(req)?;
+
+    stream.write_all(&bytes).await?;
+    stream.write_u8(0x00).await?; // null byte separator
+    Ok(())
 }
 
 async fn process_untagged_response(data: UnixResponseData, state: &SharedAppState) -> Result<()> {
@@ -521,6 +553,126 @@ mod tests {
         (socket, rx)
     }
 
+    const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// A fake backend on its own unix socket, with the queue other requests go through
+    struct Backend {
+        listener: tokio::net::UnixListener,
+        requests: tokio::sync::mpsc::UnboundedSender<UnixRequest>,
+    }
+
+    async fn start_backend(state: &SharedAppState, name: &str) -> Backend {
+        let path = std::env::temp_dir().join(format!("fkm-{name}-{}", std::process::id()));
+        _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (requests, rx) = tokio::sync::mpsc::unbounded_channel();
+        socket_task(path.to_str().unwrap().to_string(), rx, state.clone()).await;
+
+        Backend { listener, requests }
+    }
+
+    impl Backend {
+        async fn accept(&self) -> UnixStream {
+            tokio::time::timeout(REPLY_TIMEOUT, self.listener.accept())
+                .await
+                .expect("connector didn't connect")
+                .unwrap()
+                .0
+        }
+
+        /// Marks a point in what the connector sends: anything it had to say comes before it
+        fn send_marker(&self) {
+            let data = UnixRequestData::AutoSetupSettings;
+            self.requests.send(UnixRequest { tag: None, data }).unwrap();
+        }
+    }
+
+    async fn next_request(backend: &mut UnixStream) -> serde_json::Value {
+        let mut buf = Vec::new();
+        let raw = tokio::time::timeout(REPLY_TIMEOUT, read_until_null(backend, &mut buf))
+            .await
+            .expect("connector sent nothing")
+            .unwrap();
+        serde_json::from_slice(&raw).unwrap()
+    }
+
+    async fn assert_silent(backend: &mut UnixStream) {
+        let read = tokio::time::timeout(Duration::from_millis(100), backend.read_u8()).await;
+        assert!(read.is_err(), "connector sent something: {read:?}");
+    }
+
+    fn status(bluetooth: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "ConnectorStatus", "tag": null, "data": {"bluetooth": bluetooth},
+        })
+    }
+
+    #[tokio::test]
+    async fn bluetooth_is_not_reported_before_the_first_check() {
+        let state = SharedAppState::new(false).await;
+        let backend = start_backend(&state, "bt-unknown").await;
+        let mut stream = backend.accept().await;
+        assert_silent(&mut stream).await;
+
+        // the connection still works, and the first check is reported on it
+        backend.send_marker();
+        assert_eq!(next_request(&mut stream).await["type"], "AutoSetupSettings");
+        state.set_bluetooth(BluetoothState::NoAdapter);
+        assert_eq!(next_request(&mut stream).await, status("no_adapter"));
+    }
+
+    #[tokio::test]
+    async fn bluetooth_is_reported_once_per_change() {
+        let state = SharedAppState::new(false).await;
+        let backend = start_backend(&state, "bt-change").await;
+        let mut stream = backend.accept().await;
+
+        assert!(state.set_bluetooth(BluetoothState::Ok));
+        assert_eq!(next_request(&mut stream).await, status("ok"));
+
+        assert!(!state.set_bluetooth(BluetoothState::Ok));
+        assert_silent(&mut stream).await;
+
+        assert!(state.set_bluetooth(BluetoothState::NoAdapter));
+        assert_eq!(next_request(&mut stream).await, status("no_adapter"));
+        assert_silent(&mut stream).await;
+    }
+
+    #[tokio::test]
+    async fn bluetooth_is_reported_again_on_every_connection() {
+        let state = SharedAppState::new(false).await;
+        state.set_bluetooth(BluetoothState::Disabled);
+        let backend = start_backend(&state, "bt-reconnect").await;
+
+        for _ in 0..3 {
+            let mut stream = backend.accept().await;
+            assert_eq!(next_request(&mut stream).await, status("disabled"));
+            assert_silent(&mut stream).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_that_was_away_only_gets_the_current_bluetooth_state() {
+        let state = SharedAppState::new(false).await;
+        let backend = start_backend(&state, "bt-away").await;
+        let mut stream = backend.accept().await;
+        state.set_bluetooth(BluetoothState::Ok);
+        assert_eq!(next_request(&mut stream).await, status("ok"));
+
+        // the connector waits 500 ms before it connects again
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        state.set_bluetooth(BluetoothState::NoAdapter);
+        state.set_bluetooth(BluetoothState::Ok);
+        state.set_bluetooth(BluetoothState::NoAdapter);
+        backend.send_marker();
+
+        let mut stream = backend.accept().await;
+        assert_eq!(next_request(&mut stream).await, status("no_adapter"));
+        assert_eq!(next_request(&mut stream).await["type"], "AutoSetupSettings");
+        assert_silent(&mut stream).await;
+    }
+
     async fn pending_replies(socket: &Socket) -> usize {
         socket
             .get_inner()
@@ -671,6 +823,9 @@ mod tests {
             firmware_version: "v3.5.0".to_string(),
         }));
         assert!(!is_quiet(&UnixRequestData::AutoSetupSettings));
+        assert!(!is_quiet(&UnixRequestData::ConnectorStatus {
+            bluetooth: BluetoothState::Ok,
+        }));
     }
 
     #[test]

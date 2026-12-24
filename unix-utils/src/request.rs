@@ -21,6 +21,18 @@ pub struct UnixPhoneProof {
     pub signature: String,
 }
 
+/// Whether Bluetooth works on the machine the connector runs on (SPEC-018).
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BluetoothState {
+    /// There is an adapter; a scan or a write can still fail
+    Ok,
+    /// No adapter is listed, or the Bluetooth stack can't be reached
+    NoAdapter,
+    /// Turned off on purpose with `NO_BT`
+    Disabled,
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(tag = "type", content = "data")]
 #[serde(rename_all_fields = "camelCase")]
@@ -94,6 +106,11 @@ pub enum UnixRequestData {
         /// Retries per 100 packets sent to the station since the previous reading
         tx_retries_percent: Option<u32>,
     },
+    /// Sent on every change and on every new connection to the backend, without waiting for a
+    /// reply: older backends don't answer it.
+    ConnectorStatus {
+        bluetooth: BluetoothState,
+    },
     TestAck {
         esp_id: u32,
         snapshot: SnapshotData,
@@ -130,6 +147,20 @@ mod tests {
                 "data": {"espId": 1, "cardId": "3735928559", "signed": true},
             })
         );
+    }
+
+    #[test]
+    fn connector_status_carries_each_bluetooth_state_in_snake_case() {
+        for (bluetooth, expected) in [
+            (BluetoothState::Ok, "ok"),
+            (BluetoothState::NoAdapter, "no_adapter"),
+            (BluetoothState::Disabled, "disabled"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(UnixRequestData::ConnectorStatus { bluetooth }).unwrap(),
+                serde_json::json!({"type": "ConnectorStatus", "data": {"bluetooth": expected}})
+            );
+        }
     }
 
     fn phone() -> UnixPhoneProof {
