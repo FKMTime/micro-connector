@@ -6,7 +6,7 @@ use std::{
 };
 use unix_utils::{
     SnapshotData, TestPacketData,
-    request::UnixPhoneProof,
+    request::{BluetoothState, UnixPhoneProof},
     response::{PossibleGroup, TranslationLocale},
 };
 
@@ -185,6 +185,9 @@ pub struct SharedAppState {
     pub inner: std::sync::Arc<tokio::sync::RwLock<AppState>>,
     pub dev_mode: bool,
     pub connected_devices: ConnectedDevices,
+    /// `None` until the first check. A watch, not a queue: the socket task always sends the
+    /// latest state, never one that got old while the backend was away.
+    bluetooth: tokio::sync::watch::Sender<Option<BluetoothState>>,
     bc: tokio::sync::broadcast::Sender<BroadcastPacket>,
 }
 
@@ -302,6 +305,7 @@ impl SharedAppState {
         Self {
             dev_mode,
             connected_devices: ConnectedDevices::default(),
+            bluetooth: tokio::sync::watch::Sender::new(None),
             inner: std::sync::Arc::new(tokio::sync::RwLock::new(AppState {
                 server_status_received: false,
                 should_update: false,
@@ -339,6 +343,16 @@ impl SharedAppState {
 
     pub async fn send_timer_packet(&self, esp_id: u32, packet: TimerPacket) {
         self.broadcast(BroadcastPacket::Resp((esp_id, packet)));
+    }
+
+    /// Returns whether this changed the state; the backend is only told when it did.
+    pub fn set_bluetooth(&self, bluetooth: BluetoothState) -> bool {
+        self.bluetooth
+            .send_if_modified(|current| current.replace(bluetooth) != Some(bluetooth))
+    }
+
+    pub fn watch_bluetooth(&self) -> tokio::sync::watch::Receiver<Option<BluetoothState>> {
+        self.bluetooth.subscribe()
     }
 
     pub async fn get_bc(&self) -> tokio::sync::broadcast::Receiver<BroadcastPacket> {
