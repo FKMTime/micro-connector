@@ -1,0 +1,23 @@
+name: Simulator
+
+# Replays the firmware's scenarios against this micro-connector: the firmware's
+# master runs in an emulator and connects to the connector built from this PR.
+# The steps live in FKMTime/firmware, .github/workflows/simulator.yml.
+
+on:
+  pull_request:
+    paths:
+      - src/**
+      - unix-utils/**
+      - Cargo.toml
+      - Cargo.lock
+      - tests.json
+      - .github/workflows/simulator.yml
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    name: Firmware
+    uses: FKMTime/firmware/.github/workflows/simulator.yml@ci/tests-and-simulator
