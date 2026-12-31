@@ -10,7 +10,7 @@ use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{extract::WebSocketUpgrade, routing::get};
 use axum_server::tls_rustls::RustlsConfig;
-use rcgen::CertifiedKey;
+use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
@@ -64,6 +64,22 @@ fn key_from_str(key: &str) -> Result<PrivateKeyDer<'static>> {
         .ok_or_else(|| anyhow::anyhow!("Private ket returned None"))
 }
 
+/// Needs the default crypto provider to be installed.
+fn tls_config() -> Result<rustls::ServerConfig> {
+    // the stations' TLS client only accepts P-256, so don't rely on rcgen's default key type
+    let signing_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let cert = CertificateParams::new(vec!["micro-connector.local".to_string()])?
+        .self_signed(&signing_key)?;
+    let crt = cert_from_str(&cert.pem())?;
+    let key = key_from_str(&signing_key.serialize_pem())?;
+
+    let mut config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(crt, key)?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 pub fn router(state: SharedAppState) -> Router {
     Router::new()
         .route("/", get(ws_handler))
@@ -92,17 +108,7 @@ pub async fn start_server(port: u16, state: SharedAppState) -> Result<()> {
             .install_default()
             .expect("Ring default provider install error");
 
-        let CertifiedKey { cert, signing_key } =
-            rcgen::generate_simple_self_signed(vec!["micro-connector.local".to_string()])?;
-        let crt = cert_from_str(&cert.pem())?;
-        let key = key_from_str(&signing_key.serialize_pem())?;
-
-        let mut config = rustls::server::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(crt, key)?;
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-
-        let config = RustlsConfig::from_config(Arc::new(config));
+        let config = RustlsConfig::from_config(Arc::new(tls_config()?));
         axum_server::bind_rustls(addr, config)
             .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await?;
@@ -188,6 +194,12 @@ async fn handle_socket(
 mod tests {
     use super::*;
     use aes::cipher::BlockCipherDecrypt;
+    use rustls::{
+        CipherSuite, ClientConfig, ClientConnection, DigitallySignedStruct, NamedGroup,
+        ServerConnection, SignatureScheme,
+        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        pki_types::{ServerName, UnixTime},
+    };
     use std::time::Duration;
     use tokio::{
         io::AsyncWriteExt,
@@ -351,5 +363,89 @@ mod tests {
             state.connected_devices.peers(),
             [(KNOWN_DEVICE_ID, IpAddr::from([127, 0, 0, 1]))]
         );
+    }
+
+    /// Like the firmware: any certificate will do, but only P-256 signatures.
+    #[derive(Debug)]
+    struct StationVerifier;
+
+    impl ServerCertVerifier for StationVerifier {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            unreachable!("stations only speak TLS 1.3")
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+        }
+    }
+
+    /// TLS 1.3 with the only cipher suite, key exchange and signature the firmware has.
+    #[test]
+    fn station_completes_the_tls_handshake() {
+        let mut provider = rustls::crypto::ring::default_provider();
+        _ = provider.clone().install_default();
+        provider
+            .cipher_suites
+            .retain(|suite| suite.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256);
+        provider
+            .kx_groups
+            .retain(|group| group.name() == NamedGroup::secp256r1);
+
+        let client_config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(StationVerifier))
+            .with_no_client_auth();
+        let name = ServerName::try_from("micro-connector.local").unwrap();
+        let mut station = ClientConnection::new(Arc::new(client_config), name).unwrap();
+        let mut server = ServerConnection::new(Arc::new(tls_config().unwrap())).unwrap();
+
+        while station.is_handshaking() || server.is_handshaking() {
+            let mut sent = Vec::new();
+            while station.wants_write() {
+                station.write_tls(&mut sent).unwrap();
+            }
+            let mut sent = sent.as_slice();
+            while !sent.is_empty() {
+                server.read_tls(&mut sent).unwrap();
+                server.process_new_packets().expect("server refused");
+            }
+
+            let mut sent = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut sent).unwrap();
+            }
+            let mut sent = sent.as_slice();
+            while !sent.is_empty() {
+                station.read_tls(&mut sent).unwrap();
+                station.process_new_packets().expect("station refused");
+            }
+        }
     }
 }
