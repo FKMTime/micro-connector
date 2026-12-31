@@ -20,4 +20,4 @@ permissions:
 jobs:
   simulator:
     name: Firmware
-    uses: FKMTime/firmware/.github/workflows/simulator.yml@ci/tests-and-simulator
+    uses: FKMTime/firmware/.github/workflows/simulator.yml@master
