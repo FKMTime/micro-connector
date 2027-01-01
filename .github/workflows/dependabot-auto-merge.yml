@@ -5,10 +5,10 @@ name: Dependabot auto-merge
 # Majors, younger releases, and anything we can't classify, wait for a human.
 # A grouped PR reports its largest bump, so a group with one major in it waits.
 #
-# The only check on a PR is the Docker image build, which compiles the
-# connector for both platforms; there is no test run. It is path-filtered, so
-# a PR it skips (an update to this workflow alone) has no checks at all and is
-# left for a human rather than merged untested.
+# The checks on a PR are the Docker image build for both platforms, the cargo
+# tests and the firmware simulator. They are path-filtered, so a PR they skip
+# (an update to this workflow alone) has no checks at all and is left for a
+# human rather than merged untested.
 #
 # master has no branch protection, so this job waits for the checks itself,
 # then merges. Merging with GITHUB_TOKEN does not fire `push` workflows, so

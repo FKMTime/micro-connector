@@ -1,0 +1,48 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - master
+    paths: &paths
+      - src/**
+      - unix-utils/**
+      - Cargo.toml
+      - Cargo.lock
+      - tests.json
+      - .github/workflows/tests.yml
+  # Path-filtered like the image build: a Dependabot PR that touches only
+  # workflows then still has no checks and waits for a human
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tests:
+    name: Cargo tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            unix-utils
+      - name: micro-connector
+        run: cargo test --locked
+      # a path dependency with its own lockfile, not a workspace member
+      - name: unix-utils
+        working-directory: unix-utils
+        run: cargo test --locked
